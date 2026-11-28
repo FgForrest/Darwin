@@ -219,7 +219,8 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 			ensureRunsUniquely(
 					componentName, lastStoredVersion, versionComparator,
 					() -> doUpdateComponent(
-							lastStoredVersion, componentName, resourceMatcher,
+							// another node may have updated the component while this one was waiting for the lock
+							darwinStorage.getVersionDescriptorForComponent(componentName), componentName, resourceMatcher,
 							versionComparator, currentVersion
 					)
 			);
