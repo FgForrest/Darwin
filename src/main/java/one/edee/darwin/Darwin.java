@@ -21,6 +21,7 @@ import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
 import org.springframework.context.support.AbstractApplicationContext;
+import org.springframework.core.io.Resource;
 import org.springframework.lang.Nullable;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
@@ -32,6 +33,7 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
+import java.util.Set;
 
 /**
  * Darwin allows you to automatically update your database layer structure. It tracks version of the data model
@@ -216,6 +218,13 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 			final VersionDescriptor lastStoredVersion = darwinStorage.getVersionDescriptorForComponent(componentName);
 			final VersionDescriptor currentVersion = new VersionDescriptor(componentVersionString);
 
+			if (isStorageUpToDate(componentName, lastStoredVersion, currentVersion, resourceMatcher, versionComparator)) {
+				if (log.isDebugEnabled()) {
+					log.debug("Component " + componentName + " storage contains all patches up to version " + currentVersion + " - nothing to update.");
+				}
+				return;
+			}
+
 			ensureRunsUniquely(
 					componentName, lastStoredVersion, versionComparator,
 					() -> doUpdateComponent(
@@ -228,6 +237,45 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 
 
     }
+
+	/**
+	 * Recognizes a storage that needs no update without taking the cluster lock: the component has a stored version and
+	 * every patch (and create script) available for the current version is recorded as finished. The check reads one
+	 * query instead of locking, inserting and checking every patch in its own transaction, which every application did
+	 * on every start. Anything else (a new patch, a component without version or patch records) takes the regular path
+	 * under the lock, which checks the same conditions again.
+	 */
+	private boolean isStorageUpToDate(
+		@NonNull String componentName,
+		@Nullable VersionDescriptor storedVersion,
+		@NonNull VersionDescriptor currentVersion,
+		@NonNull ResourceMatcher resourceMatcher,
+		@NonNull VersionComparator versionComparator
+	) {
+		if (storedVersion == null || !storageChecker.existPatchAndSqlTable()) {
+			return false;
+		}
+		final Platform platform = storageChecker.getPlatform();
+		final Set<String> finishedPatches = darwinStorage.getFinishedPatchNames(componentName, platform);
+		if (finishedPatches.isEmpty()) {
+			return false;
+		}
+		for (Resource resource : resourceAccessor.getSortedResourceList(platform)) {
+			final String patchName = resourceMatcher.getPatchNameFromResource(resource);
+			if (
+				resourceMatcher.isResourceAcceptable(PatchType.EVOLVE, patchName) ||
+					resourceMatcher.isResourceAcceptable(PatchType.CREATE, patchName)
+			) {
+				final Patch patch = new Patch(patchName, componentName, platform, LocalDateTime.now());
+				// the create script has no version - it is compared as lower than any version, so it must be finished too
+				if (versionComparator.compare(resourceMatcher.getVersionFromPatch(patch), currentVersion) <= 0 &&
+					!finishedPatches.contains(patchName)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
 
 	/**
 	 * This method is used to setup extra Darwin instance that looks up to the Classpath and initializes data

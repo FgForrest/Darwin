@@ -9,6 +9,8 @@ import one.edee.darwin.resources.ResourceAccessor;
 import org.springframework.lang.Nullable;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.Set;
 
 /**
  * Describes base persistence layer contract for Darwin.
@@ -123,6 +125,20 @@ public interface DarwinStorage {
      * @param componentName name of component what we want check
      */
     boolean isAnyPatchRecordedFor(@NonNull String componentName);
+
+    /**
+     * Returns names of all patches of the component that are recorded as finished on the platform, in a single query.
+     * Darwin uses it to recognize a storage that needs no update without taking the cluster lock.
+     *
+     * @param componentName name of the component
+     * @param platform      database platform the patches were written for
+     * @return names of finished patches, empty when none is recorded or the patch table does not exist; the default
+     * returns an empty set, so a storage that does not implement it always takes the regular path under the lock
+     */
+    @NonNull
+    default Set<String> getFinishedPatchNames(@NonNull String componentName, @NonNull Platform platform) {
+        return Collections.emptySet();
+    }
 
     /**
      * Inserts information about the component to the database with initial data layer version of 1.0

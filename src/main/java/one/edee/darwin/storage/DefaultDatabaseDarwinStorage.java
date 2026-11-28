@@ -21,8 +21,10 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static java.util.Optional.ofNullable;
@@ -213,6 +215,20 @@ public class DefaultDatabaseDarwinStorage extends AbstractDatabaseStorage implem
         return patchFromDb != null && patchFromDb.getFinishedOn() != null;
     }
 
+    @NonNull
+    @Override
+    public Set<String> getFinishedPatchNames(@NonNull String componentName, @NonNull Platform platform) {
+        final String sql = STATEMENTS_CACHE.computeIfAbsent(
+            getKey(StorageStatement.GET_FINISHED_PATCH_NAMES), this::readContentFromResource
+        );
+        try {
+            return new HashSet<>(jdbcTemplate.queryForList(sql, String.class, componentName, platform.name()));
+        } catch (BadSqlGrammarException ignored) {
+            // DARWIN_PATCH table probably doesn't exist
+            return new HashSet<>();
+        }
+    }
+
     @Override
     public boolean isAnyPatchRecordedFor(@NonNull String componentName) {
         final String sql = STATEMENTS_CACHE.computeIfAbsent(
@@ -359,6 +375,7 @@ public class DefaultDatabaseDarwinStorage extends AbstractDatabaseStorage implem
         UPDATE_COMPONENT("update_component.sql"),
         IS_ANY_PATCH_FOR_COMPONENT("select_isAnyPatchRecordedForComponent.sql"),
         GET_PATCH("select_patchFromDb.sql"),
+        GET_FINISHED_PATCH_NAMES("select_finishedPatchNames.sql"),
         INSERT_PATCH("insert_patch.sql"),
         MARK_PATCH_AS_FINISHED("update_markPatchAsFinished.sql"),
         UPDATE_SQL_SCRIPT("update_script.sql"),
