@@ -296,29 +296,41 @@ public class Locker implements InitializingBean, ApplicationContextAware {
     }
 
     /**
-     * Method stores lock on particular process and start lock restorer.
+     * Method stores lock on particular process and start lock restorer. A missing `ScheduledExecutorService` is
+     * reported before the lock is acquired; when the restorer cannot be scheduled, the lock is released again and
+     * the exception is rethrown.
      *
-     * @param processName name of the process we want to lock
-     * @param until       date until lock should be kept providing no one has unlock it by then
+     * @param processName    name of the process we want to lock
+     * @param until          date until lock should be kept providing no one has unlock it by then
+     * @param lockerRestorer asked by every scheduled check whether the process has finished - the lease is renewed
+     *                       only while it has not; `null` leases without renewal
+     * @return key for unlocking stored lock
      * @throws ProcessIsLockedException when lock is already leased
      */
     public String leaseProcess(String processName, LocalDateTime until, LockRestorer lockerRestorer) throws ProcessIsLockedException {
+        checkScheduledExecutorService(lockerRestorer);
         final String unlockKey = leaseProcess(processName, until);
-        setupCheckLockTimerTask(processName, until, lockerRestorer, LocalDateTime.now(), enhanceUnlockKey(unlockKey));
+        startLockRestorer(processName, until, lockerRestorer, unlockKey);
         return cleanUnlockKey(unlockKey);
     }
 
     /**
-     * Method stores lock on particular process and start lock restorer.
+     * Method stores lock on particular process and start lock restorer. A missing `ScheduledExecutorService` is
+     * reported before the lock is acquired; when the restorer cannot be scheduled, the lock is released again and
+     * the exception is rethrown.
      *
-     * @param processName name of the process we want to lock
-     * @param until       date until lock should be kept providing no one has unlock it by then
+     * @param processName               name of the process we want to lock
+     * @param until                     date until lock should be kept providing no one has unlock it by then
+     * @param waitForLockInMilliseconds wait between the `retryTimes` attempts to acquire the lock
+     * @param lockerRestorer            asked by every scheduled check whether the process has finished - the lease is
+     *                                  renewed only while it has not; `null` leases without renewal
      * @return key for unlocking stored lock
      * @throws ProcessIsLockedException when lock is already leased
      */
     public String leaseProcess(String processName, LocalDateTime until, int waitForLockInMilliseconds, LockRestorer lockerRestorer) throws ProcessIsLockedException {
+        checkScheduledExecutorService(lockerRestorer);
         final String unlockKey = leaseProcess(processName, until, waitForLockInMilliseconds);
-        setupCheckLockTimerTask(processName, until, lockerRestorer, LocalDateTime.now(), enhanceUnlockKey(unlockKey));
+        startLockRestorer(processName, until, lockerRestorer, unlockKey);
         return cleanUnlockKey(unlockKey);
     }
 
@@ -430,27 +442,64 @@ public class Locker implements InitializingBean, ApplicationContextAware {
             final long renewTime = Duration.between(now, until).toMillis();
             // Each renewal extends the lease by renewTime and an expired lease cannot be renewed, so checks run
             // several times per lease: one transiently failed renewal is retried by the next check while the
-            // previous lease is still valid. Non-positive lease keeps failing in scheduleAtFixedRate as before.
+            // previous lease is still valid. Non-positive lease fails in scheduleAtFixedRate (the lock is released).
             final long period = renewTime > 0 ?
                 Math.max(1L, renewTime / CheckLockTimerTask.CHECKS_PER_LEASE) : renewTime;
             final long delayTime = Math.max(0L, period);
             processMap.put(processName + unlockKey, lockerRestorer);
             final CheckLockTimerTask timerTask = new CheckLockTimerTask(this, processName, unlockKey, renewTime);
-            if (scheduledExecutorService == null) {
-                final Map<String, ScheduledExecutorService> scheduledExecutors = applicationContext.getBeansOfType(ScheduledExecutorService.class);
-                if (!scheduledExecutors.isEmpty()) {
-                    if (scheduledExecutors.size() == 1) {
-                        scheduledExecutorService = scheduledExecutors.values().iterator().next();
-                    } else {
-                        scheduledExecutorService = scheduledExecutors.get(preferredScheduledExecutorService);
-                    }
-                }
-                Assert.notNull(scheduledExecutorService, "Scheduled executor service not found!");
-            }
             timerTask.setScheduledFuture(
-                scheduledExecutorService.scheduleAtFixedRate(timerTask, delayTime, period, TimeUnit.MILLISECONDS)
+                getScheduledExecutorService().scheduleAtFixedRate(timerTask, delayTime, period, TimeUnit.MILLISECONDS)
             );
         }
+    }
+
+    /**
+     * Starts the lock restorer of a just acquired lock. When it cannot be started, the lock is released: the caller
+     * gets no unlock key, so the process would stay locked until the lease expires.
+     */
+    private void startLockRestorer(String processName, LocalDateTime until, LockRestorer lockerRestorer, String unlockKey) {
+        final String enhancedUnlockKey = enhanceUnlockKey(unlockKey);
+        try {
+            setupCheckLockTimerTask(processName, until, lockerRestorer, LocalDateTime.now(), enhancedUnlockKey);
+        } catch (RuntimeException ex) {
+            processMap.remove(processName + enhancedUnlockKey);
+            try {
+                lockStorage.releaseProcess(processName, enhancedUnlockKey);
+            } catch (RuntimeException releaseFailure) {
+                ex.addSuppressed(releaseFailure);
+            }
+            throw ex;
+        }
+    }
+
+    /**
+     * A missing scheduler is a configuration error - it is reported before acquiring a lock that could not be renewed.
+     */
+    private void checkScheduledExecutorService(LockRestorer lockerRestorer) {
+        if (lockerRestorer != null) {
+            // a switched-off locker needs no scheduler, report the real cause
+            checkStatus();
+            getScheduledExecutorService();
+        }
+    }
+
+    /**
+     * Returns the scheduler of lock restorers: the configured one, the only one in the context or the preferred one.
+     */
+    private ScheduledExecutorService getScheduledExecutorService() {
+        if (scheduledExecutorService == null) {
+            final Map<String, ScheduledExecutorService> scheduledExecutors = applicationContext.getBeansOfType(ScheduledExecutorService.class);
+            if (!scheduledExecutors.isEmpty()) {
+                if (scheduledExecutors.size() == 1) {
+                    scheduledExecutorService = scheduledExecutors.values().iterator().next();
+                } else {
+                    scheduledExecutorService = scheduledExecutors.get(preferredScheduledExecutorService);
+                }
+            }
+            Assert.notNull(scheduledExecutorService, "Scheduled executor service not found!");
+        }
+        return scheduledExecutorService;
     }
 
     /**

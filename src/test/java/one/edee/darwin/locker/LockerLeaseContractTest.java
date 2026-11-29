@@ -9,6 +9,7 @@ import org.springframework.context.support.GenericApplicationContext;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.UUID;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -152,6 +153,93 @@ class LockerLeaseContractTest {
         }
     }
 
+    @Test
+    void lockIsReleasedWhenItsRenewalCannotBeScheduled() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+        executor.shutdown();
+        try (GenericApplicationContext context = context("test-instance")) {
+            context.getBeanFactory().registerSingleton("scheduler", executor);
+            RecordingStorage storage = new RecordingStorage(0);
+            Locker locker = locker(storage, context);
+            assertThrows(RejectedExecutionException.class,
+                () -> locker.leaseProcess("unscheduled", LocalDateTime.now().plusHours(1), () -> false));
+            // the caller gets no unlock key, so nobody could release the lock before it expires in an hour
+            assertEquals(1, storage.creations);
+            assertEquals(storage.createdKey, storage.releasedKey, "The acquired lock must be released");
+            assertTrue(locker.getProcessMap().isEmpty(), "The restorer must not stay registered");
+        }
+    }
+
+    @Test
+    void lockIsReleasedWhenItsRenewalCannotBeScheduledWhileWaitingForTheLock() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+        executor.shutdown();
+        try (GenericApplicationContext context = context("test-instance")) {
+            context.getBeanFactory().registerSingleton("scheduler", executor);
+            RecordingStorage storage = new RecordingStorage(0);
+            Locker locker = locker(storage, context);
+            assertThrows(RejectedExecutionException.class,
+                () -> locker.leaseProcess("unscheduled", LocalDateTime.now().plusHours(1), 100, () -> false));
+            assertEquals(1, storage.creations);
+            assertEquals(storage.createdKey, storage.releasedKey, "The acquired lock must be released");
+            assertTrue(locker.getProcessMap().isEmpty(), "The restorer must not stay registered");
+        }
+    }
+
+    @Test
+    void releaseFailureDoesNotHideTheSchedulingFailure() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+        executor.shutdown();
+        try (GenericApplicationContext context = context("test-instance")) {
+            context.getBeanFactory().registerSingleton("scheduler", executor);
+            RecordingStorage storage = new RecordingStorage(0);
+            storage.releaseFailure = new IllegalStateException("database unavailable");
+            Locker locker = locker(storage, context);
+            RejectedExecutionException thrown = assertThrows(RejectedExecutionException.class,
+                () -> locker.leaseProcess("unscheduled", LocalDateTime.now().plusHours(1), () -> false));
+            assertArrayEquals(new Throwable[]{storage.releaseFailure}, thrown.getSuppressed());
+        }
+    }
+
+    @Test
+    void missingSchedulerIsReportedBeforeTheLockIsAcquired() {
+        try (GenericApplicationContext context = context("test-instance")) {
+            RecordingStorage storage = new RecordingStorage(0);
+            Locker locker = locker(storage, context);
+            assertThrows(IllegalArgumentException.class,
+                () -> locker.leaseProcess("unscheduled", LocalDateTime.now().plusHours(1), () -> false));
+            assertThrows(IllegalArgumentException.class,
+                () -> locker.leaseProcess("unscheduled", LocalDateTime.now().plusHours(1), 100, () -> false));
+            assertEquals(0, storage.creations, "A configuration error must not leave a lock behind");
+            assertTrue(locker.getProcessMap().isEmpty());
+        }
+    }
+
+    @Test
+    void disabledLockerIsReportedBeforeTheMissingScheduler() {
+        try (GenericApplicationContext context = context("test-instance")) {
+            RecordingStorage storage = new RecordingStorage(0);
+            Locker locker = locker(storage, context);
+            locker.afterPropertiesSet(); // no data source: skipIfDataSourceNotPresent switches it off
+            assertThrows(IllegalStateException.class,
+                () -> locker.leaseProcess("disabled", LocalDateTime.now().plusHours(1), () -> false));
+            assertThrows(IllegalStateException.class,
+                () -> locker.leaseProcess("disabled", LocalDateTime.now().plusHours(1), 10, () -> false));
+            assertEquals(0, storage.creations);
+        }
+    }
+
+    @Test
+    void leaseWithoutRestorerDoesNotRequireAScheduler() throws Exception {
+        try (GenericApplicationContext context = context("test-instance")) {
+            RecordingStorage storage = new RecordingStorage(0);
+            Locker locker = locker(storage, context);
+            locker.leaseProcess("plain", LocalDateTime.now().plusHours(1), (LockRestorer) null);
+            assertEquals(1, storage.creations);
+            assertTrue(locker.getProcessMap().isEmpty());
+        }
+    }
+
     private static GenericApplicationContext context(String instance) {
         GenericApplicationContext context = new GenericApplicationContext();
         context.getBeanFactory().registerSingleton("instanceIdProvider", (InstanceIdProvider) () -> instance);
@@ -171,7 +259,10 @@ class LockerLeaseContractTest {
         private LocalDateTime deadline;
         private int renewals;
         private int creations;
+        private String createdKey;
+        private String releasedKey;
         private RuntimeException failure;
+        private RuntimeException releaseFailure;
         private int failuresLeft = Integer.MAX_VALUE;
         private LockState renewResult = LockState.AVAILABLE;
 
@@ -181,10 +272,17 @@ class LockerLeaseContractTest {
         @Override public LockState getProcessLock(String name, LocalDateTime now) { return LockState.AVAILABLE; }
         @Override public LockState createLock(String name, LocalDateTime until, String key) {
             creations++;
+            createdKey = key;
             deadline = until;
             return LockState.LEASED;
         }
-        @Override public LockState releaseProcess(String name, String key) { return LockState.AVAILABLE; }
+        @Override public LockState releaseProcess(String name, String key) {
+            releasedKey = key;
+            if (releaseFailure != null) {
+                throw releaseFailure;
+            }
+            return LockState.AVAILABLE;
+        }
         @Override public LockState renewLease(String name, String key, LocalDateTime until) {
             renewals++;
             if (failure != null && failuresLeft > 0) {
