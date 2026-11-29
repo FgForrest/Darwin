@@ -216,19 +216,22 @@ public abstract class LockerTest extends AbstractDarwinTest {
         String key = locker.leaseProcess("testProcess", LocalDateTime.now().plusSeconds(6), restorer);
         try {
             String sql = "select leaseUntil from DARWIN_LOCK where processName = ?";
-            LocalDateTime original = getJdbcTemplate().queryForObject(sql, LocalDateTime.class, "testProcess");
+            final java.util.Set<LocalDateTime> leases = new java.util.HashSet<>();
+            leases.add(getJdbcTemplate().queryForObject(sql, LocalDateTime.class, "testProcess"));
             // Every renewal must happen while the previous lease is still valid, otherwise the guarded
             // renewal is rejected and the lease silently expires; observe several consecutive cycles.
-            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(25);
-            while (counter.get() < 3 && System.nanoTime() < deadline) {
+            // The first renewal (at 2 s) alone keeps the lease only until 8 s, so a lease still held after
+            // the fifth check (10 s) proves that the later renewals extended it as well.
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
+            while (counter.get() < 5 && System.nanoTime() < deadline) {
                 Thread.sleep(50);
                 assertFalse(locker.canLease("testProcess"), "Lease expired after " + counter.get() + " restorer checks");
+                leases.add(getJdbcTemplate().queryForObject(sql, LocalDateTime.class, "testProcess"));
             }
-            assertTrue(counter.get() >= 3, "The restorer must keep running for several cycles");
+            assertTrue(counter.get() >= 5, "The restorer must keep running for several cycles");
             Thread.sleep(500);
             assertFalse(locker.canLease("testProcess"), "Lease must stay valid after repeated renewals");
-            LocalDateTime renewed = getJdbcTemplate().queryForObject(sql, LocalDateTime.class, "testProcess");
-            assertTrue(renewed.isAfter(original), "The restorer must actually extend the database lease");
+            assertTrue(leases.size() >= 4, "Each renewal must extend the database lease, seen " + leases);
         } finally {
             finished.set(true);
             locker.releaseProcess("testProcess", key);
