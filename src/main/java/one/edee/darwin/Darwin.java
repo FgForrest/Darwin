@@ -34,6 +34,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /**
  * Darwin allows you to automatically update your database layer structure. It tracks version of the data model
@@ -72,6 +73,10 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 	@Getter @Setter private StorageUpdater storageUpdater;
 	@Getter @Setter private StorageChecker storageChecker;
 	@Getter @Setter private PlatformTransactionManager transactionManager;
+	/**
+	 * Pause between the attempts to lease the update lock while another node holds it.
+	 */
+	@Getter @Setter private int waitForLockInMilliseconds = 5000;
 	@Getter private ApplicationContext applicationContext;
 
     @Override
@@ -231,6 +236,10 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 							// another node may have updated the component while this one was waiting for the lock
 							darwinStorage.getVersionDescriptorForComponent(componentName), componentName, resourceMatcher,
 							versionComparator, currentVersion
+					),
+					() -> isStorageUpToDate(
+							componentName, darwinStorage.getVersionDescriptorForComponent(componentName),
+							currentVersion, resourceMatcher, versionComparator
 					)
 			);
 		}
@@ -519,18 +528,23 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 
 	/**
 	 * Ensures that the provided logic executes uniquely by acquiring a process-level lock
-	 * for the specified component. If the lock is already held by another thread, the logic is skipped.
+	 * for the specified component. When another node keeps the lock longer than this node waits for it, the start
+	 * fails - the application must not run on an outdated database structure - unless the other node has finished
+	 * the same update in the meantime.
 	 *
 	 * @param componentName the name of the component for which the process lock is to be acquired
 	 * @param existingVersion the existing version descriptor of the component
 	 * @param comparator the comparator used to compare version descriptors
 	 * @param logic the logic to execute once the lock is acquired
+	 * @param updatedByAnotherNode tells whether the database already contains the result of the logic
+	 * @throws IllegalStateException when the lock cannot be acquired and the database is still not up to date
 	 */
     private void ensureRunsUniquely(
 		@NonNull String componentName,
 		@Nullable VersionDescriptor existingVersion,
 		@NonNull VersionComparator comparator,
-		@NonNull Runnable logic
+		@NonNull Runnable logic,
+		@NonNull BooleanSupplier updatedByAnotherNode
 	) {
 		final String processName = getLockProcessName(componentName);
 		String unlockKey = null;
@@ -539,9 +553,17 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 			unlockKey = acquireProcessLockKey(componentName, existingVersion, comparator, processName);
 			logic.run();
 
-		} catch(ProcessIsLockedException ignored) {
-			String msg = "Skipping darwin - another thread is performing darwin for component " + componentName;
-			log.error(msg);
+		} catch(ProcessIsLockedException ex) {
+			if (updatedByAnotherNode.getAsBoolean()) {
+				if (log.isInfoEnabled()) {
+					log.info("Process " + processName + " is still locked by another node, which has already updated component " + componentName + ".");
+				}
+			} else {
+				throw new IllegalStateException(
+					"Component " + componentName + " cannot be updated: process " + processName +
+						" is locked by another node and the database structure is not up to date.", ex
+				);
+			}
 		} finally {
 			//release lock
 			if(unlockKey != null) {
@@ -551,8 +573,8 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 	}
 
     /**
-     * Method will try to acquire lock for auto update process. If it fails, it tries several times with some
-     * timeout to let original thread to unlock the process.
+     * Method will try to acquire lock for auto update process. If it fails, it tries several times with
+     * {@link #waitForLockInMilliseconds} pause to let another node finish and release the lock.
      *
      * @throws ProcessIsLockedException if process is locked and cannot be acquired
      */
@@ -571,7 +593,7 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
             while (unlockKey == null && i < 20) {
                 try {
                     i++;
-                    unlockKey = locker.leaseProcess(processName, LocalDateTime.now().plusMinutes(2), 5000);
+                    unlockKey = locker.leaseProcess(processName, LocalDateTime.now().plusMinutes(2), waitForLockInMilliseconds);
                 } catch (ProcessIsLockedException ex) {
                     lastException = ex;
                     if (log.isInfoEnabled()) {
