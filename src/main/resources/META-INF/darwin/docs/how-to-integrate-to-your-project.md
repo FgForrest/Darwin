@@ -18,6 +18,9 @@ dependencies {
 }
 ```
 
+Darwin needs Spring Framework 5.3+ (`spring-context`, `spring-jdbc` and `spring-tx`) but does not bring it - its Spring
+dependencies are `provided`, so the application uses its own Spring version.
+
 ## Use in your Spring Java Configuration
 
 Declare Darwin bean in your Spring Java Config:
