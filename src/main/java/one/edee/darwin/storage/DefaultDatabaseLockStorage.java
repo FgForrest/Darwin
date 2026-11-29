@@ -77,7 +77,8 @@ public class DefaultDatabaseLockStorage extends TransactionalDatabaseLockStorage
 				getKey(LockStorageStatement.LOCK_INSTANCE_DELETE), this::readContentFromResource
 		);
 		try {
-			return jdbcTemplate.update(instanceDeleteScript, "%"+instanceId);
+			// exact match - a suffix pattern would also remove the locks of instance `prod_east` for instance `east`
+			return jdbcTemplate.update(instanceDeleteScript, instanceId);
 		} catch (EmptyResultDataAccessException ignored) {
 			//no lock found
 			return 0;

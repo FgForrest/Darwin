@@ -273,6 +273,8 @@ public class Locker implements InitializingBean, ApplicationContextAware {
 
         try {
             until = normalizeDate(until);
+            // the random part must not contain the instance delimiter: instance cleanup takes everything from the
+            // first delimiter on as the instance identifier
             final String unlockKey = enhanceUnlockKey(UUID.randomUUID().toString());
             final LockState lockState = lockStorage.createLock(processName, until, unlockKey);
             Assert.isTrue(lockState == LockState.LEASED, "Lock was not created!");

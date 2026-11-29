@@ -85,6 +85,51 @@ public abstract class LockerTest extends AbstractDarwinTest {
 	}
 
 	@Test
+	public void instanceCleanupKeepsLocksOfOtherInstances() throws Exception {
+		InstanceIdConfiguration.TestInstanceIdProvider testInstanceIdProvider = (InstanceIdConfiguration.TestInstanceIdProvider) instanceIdProvider;
+		final String oldId = testInstanceIdProvider.getInstanceId();
+		try {
+			testInstanceIdProvider.setNodeId("northeast");
+			locker.leaseProcess("cleanup-northeast", nowPlusHour);
+			testInstanceIdProvider.setNodeId("prod_east");
+			locker.leaseProcess("cleanup-prod-east", nowPlusHour);
+			testInstanceIdProvider.setNodeId("east");
+			locker.leaseProcess("cleanup-east", nowPlusHour);
+
+			// instance `east` restarts and removes its own stale locks - the other instances are still running
+			assertEquals(1, locker.releaseProcessesForInstance());
+			assertFalse(locker.canLease("cleanup-northeast"), "Lock of instance northeast must survive");
+			assertFalse(locker.canLease("cleanup-prod-east"), "Lock of instance prod_east must survive");
+			assertTrue(locker.canLease("cleanup-east"));
+		} finally {
+			testInstanceIdProvider.setNodeId("northeast");
+			locker.releaseProcessesForInstance();
+			testInstanceIdProvider.setNodeId("prod_east");
+			locker.releaseProcessesForInstance();
+			testInstanceIdProvider.setNodeId("east");
+			locker.releaseProcessesForInstance();
+			testInstanceIdProvider.setNodeId(oldId);
+		}
+	}
+
+	@Test
+	public void instanceCleanupKeepsLocksWithoutInstanceDelimiter() throws Exception {
+		// a key without `_` carries no instance identifier, so no instance cleanup may remove its lock
+		final String processName = "cleanup-no-delimiter";
+		getJdbcTemplate().update(
+				"insert into DARWIN_LOCK (processName, leaseUntil, unlockKey) values (?, ?, ?)",
+				processName, java.sql.Timestamp.valueOf(nowPlusDay), "0123456789abcdef0123456789abcdef"
+		);
+		try {
+			assertFalse(locker.canLease(processName));
+			locker.releaseProcessesForInstance();
+			assertFalse(locker.canLease(processName), "Lock without an instance identifier must survive");
+		} finally {
+			getJdbcTemplate().update("delete from DARWIN_LOCK where processName = ?", processName);
+		}
+	}
+
+	@Test
 	public void testReleaseProcess() throws Exception {
 		String processName = "processTest4";
 		String unlockKey = locker.leaseProcess(processName, nowPlusHour);

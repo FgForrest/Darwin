@@ -17,7 +17,13 @@ public interface LockStorage {
 	LocalDateTime getCurrentDatabaseTime();
 
 	/**
-	 * Method returns all existing process locks for specific instance.
+	 * Removes all locks of the given instance, e.g. the locks left behind by its previous run. On MySQL the default
+	 * database storage compares the instance identifier under the collation of the `unlockKey` column, which is
+	 * case-insensitive by default.
+	 * @param instanceId instance part of the unlock keys including the leading delimiter, i.e. everything from the
+	 *                   first `_` of the key on; locks of other instances are kept even when their identifier
+	 *                   ends with this one
+	 * @return the number of removed locks
 	 */
 	int releaseProcessesForInstance(String instanceId);
 
