@@ -107,6 +107,8 @@ public class CheckLockTimerTask extends TimerTask {
             if (log.isDebugEnabled()) {
                 log.debug("Count of renew gain max value. Lock is not renewed.");
             }
+            // no further check calls the restorer, so the locker must not keep it (and what it references)
+            locker.getProcessMap().remove(processName + unlockKey);
             cancel();
             return;
         }

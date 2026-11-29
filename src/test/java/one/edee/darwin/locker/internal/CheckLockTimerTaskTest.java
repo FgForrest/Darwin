@@ -102,4 +102,24 @@ class CheckLockTimerTaskTest {
         // the same window as the former 10 renewals at 0.7, 1.7, ... 9.7 lease periods
         assertEquals(29, attempts.get());
     }
+
+    @Test
+    void renewalLimitForgetsTheRestorer() {
+        Locker locker = new Locker() {
+            @Override
+            public void renewLeaseOnce(String processName, String unlockKey, LocalDateTime until) {
+                // every renewal succeeds, the process never finishes
+            }
+        };
+        locker.getProcessMap().put("process" + "key", () -> false);
+        CheckLockTimerTask task = new CheckLockTimerTask(locker, "process", "key", 1000);
+        // the renewal limit is 29 checks
+        for (int i = 0; i < 29; i++) {
+            task.run();
+        }
+        assertTrue(locker.getProcessMap().containsKey("processkey"), "Restorer must stay registered up to the limit");
+        task.run();
+        // no further check will ever call the restorer, so the locker must not keep it (and what it references)
+        assertFalse(locker.getProcessMap().containsKey("processkey"), "Restorer must be dropped at the renewal limit");
+    }
 }
