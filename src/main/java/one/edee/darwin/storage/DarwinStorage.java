@@ -128,12 +128,15 @@ public interface DarwinStorage {
 
     /**
      * Returns names of all patches of the component that are recorded as finished on the platform, in a single query.
-     * Darwin uses it to recognize a storage that needs no update without taking the cluster lock.
+     * Darwin uses it to recognize a storage that needs no update without taking the cluster lock, and to recognize that
+     * another node has finished the update while keeping the lock.
      *
      * @param componentName name of the component
      * @param platform      database platform the patches were written for
      * @return names of finished patches, empty when none is recorded or the patch table does not exist; the default
-     * returns an empty set, so a storage that does not implement it always takes the regular path under the lock
+     * returns an empty set, so Darwin never recognizes a storage that does not implement it as up to date by this
+     * method - it takes the regular path and fails the start whenever another node keeps the lock longer than Darwin
+     * waits for it
      */
     @NonNull
     default Set<String> getFinishedPatchNames(@NonNull String componentName, @NonNull Platform platform) {

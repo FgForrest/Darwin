@@ -74,7 +74,9 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 	@Getter @Setter private StorageChecker storageChecker;
 	@Getter @Setter private PlatformTransactionManager transactionManager;
 	/**
-	 * Pause between the attempts to lease the update lock while another node holds it.
+	 * Pause after each failed attempt to lease the update lock while another node holds it. Darwin makes 20 attempts
+	 * and the {@link Locker} tries each of them {@code retryTimes} times, so the start gives up after at most 20 times
+	 * {@code retryTimes} pauses and fails, unless the other node has updated the database in the meantime.
 	 */
 	@Getter @Setter private int waitForLockInMilliseconds = 5000;
 	@Getter private ApplicationContext applicationContext;
@@ -249,10 +251,10 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 
 	/**
 	 * Recognizes a storage that needs no update without taking the cluster lock: the component has a stored version and
-	 * every patch (and create script) available for the current version is recorded as finished. The check reads one
-	 * query instead of locking, inserting and checking every patch in its own transaction, which every application did
-	 * on every start. Anything else (a new patch, a component without version or patch records) takes the regular path
-	 * under the lock, which checks the same conditions again.
+	 * every patch (and create script) available for the current version is recorded as finished. Besides the patch
+	 * table check it needs a single query, whereas the regular path takes the lock and inserts and checks every patch in
+	 * its own transaction. Anything else (a new patch, a component without version or patch records) takes the regular
+	 * path under the lock, which checks the same conditions again.
 	 */
 	private boolean isStorageUpToDate(
 		@NonNull String componentName,

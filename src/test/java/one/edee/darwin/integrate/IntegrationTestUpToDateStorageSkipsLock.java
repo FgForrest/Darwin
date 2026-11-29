@@ -3,11 +3,13 @@ package one.edee.darwin.integrate;
 import one.edee.darwin.Darwin;
 import one.edee.darwin.exception.ProcessIsLockedException;
 import one.edee.darwin.locker.Locker;
+import one.edee.darwin.model.Platform;
 import one.edee.darwin.storage.DarwinStorage;
 import one.edee.darwin.storage.StorageUpdater;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -44,6 +46,17 @@ public abstract class IntegrationTestUpToDateStorageSkipsLock extends AbstractCl
 	}
 
 	@Test
+	public void shouldInstallComponentUnderLock() {
+		final CountingLocker locker = initLocker(new CountingLocker(), UnaryOperator.identity());
+		final Darwin node = componentDarwin(CURRENT_VERSION, componentResources(false), locker);
+
+		node.evolve();
+
+		assertTrue(locker.leases.get() > 0, "A component without stored version must be installed under the lock");
+		assertPatchFinishedInDb(node.getDarwinStorage(), patch(node, LAST_PATCH));
+	}
+
+	@Test
 	public void shouldTakeLockWhenPatchIsRecordedButNotFinished() {
 		final CountingLocker locker = installComponent();
 		final Darwin node = componentDarwin(CURRENT_VERSION, componentResources(false), locker);
@@ -71,6 +84,21 @@ public abstract class IntegrationTestUpToDateStorageSkipsLock extends AbstractCl
 
 		assertTrue(locker.leases.get() > 0, "A component without patch records must be handled under the lock");
 		assertFalse(darwinStorage.getFinishedPatchNames(COMPONENT, node.getStorageChecker().getPlatform()).isEmpty());
+	}
+
+	@Test
+	public void shouldCountOnlyFinishedPatchesOfComponentAndPlatform() {
+		final CountingLocker locker = installComponent();
+		final Darwin node = componentDarwin(CURRENT_VERSION, componentResources(false), locker);
+		final DarwinStorage darwinStorage = node.getDarwinStorage();
+		final Platform platform = node.getStorageChecker().getPlatform();
+		final Platform otherPlatform = platform == Platform.H2 ? Platform.MYSQL : Platform.H2;
+		markUnfinished("patchName = '" + LAST_PATCH + "'");
+		// the same patch finished on another platform and by another component
+		darwinStorage.markPatchAsFinished(darwinStorage.insertPatchToDatabase(LAST_PATCH, COMPONENT, LocalDateTime.now(), otherPlatform));
+		darwinStorage.markPatchAsFinished(darwinStorage.insertPatchToDatabase(LAST_PATCH, "otherComponent", LocalDateTime.now(), platform));
+
+		assertEquals(Collections.singleton("create.sql"), darwinStorage.getFinishedPatchNames(COMPONENT, platform));
 	}
 
 	@Test

@@ -11,10 +11,12 @@ import one.edee.darwin.resources.ResourceAccessorForTest;
 import one.edee.darwin.spring.DarwinConfiguration;
 import one.edee.darwin.storage.LockStorage;
 import one.edee.darwin.utils.DarwinTestHelper;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
 import org.springframework.jdbc.BadSqlGrammarException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -26,15 +28,20 @@ import java.util.function.UnaryOperator;
 /**
  * Ancestor of the tests that evolve a component of their own. Darwin evolves its own component without the cluster
  * lock (its stored version stays below the version that introduced the lock), this component is evolved under it.
- * The component consists of `create.sql` and `patch_2.0.sql`; {@link #LATE_PATCH} comes from another location and
+ * The component consists of {@code create.sql} and {@code patch_2.0.sql}; {@link #LATE_PATCH} comes from another location and
  * plays a patch that the database does not know yet.
+ * <p>
+ * The tests of a class share one application context - every context of the test configuration keeps its own
+ * connection pool open until the JVM ends, which a database with a limited number of server processes (Oracle XE)
+ * does not survive per test method. After each test the records and tables of the test components are deleted,
+ * the infrastructure tables and the records of Darwin itself stay.
  */
 @ContextConfiguration(
 	classes = {
 		DarwinConfiguration.class
 	}
 )
-@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
+@DirtiesContext
 public abstract class AbstractClusterLockComponentTest extends AbstractDarwinTest {
 	protected static final String COMPONENT = "clusterLockTest";
 	protected static final String CURRENT_VERSION = "6.0";
@@ -100,7 +107,7 @@ public abstract class AbstractClusterLockComponentTest extends AbstractDarwinTes
 	}
 
 	@AfterEach
-	public void dropComponentAndInfrastructureTables() {
+	public void deleteTestComponents() {
 		for (String table : COMPONENT_TABLES) {
 			try {
 				getJdbcTemplate().execute("DROP TABLE " + table);
@@ -108,7 +115,18 @@ public abstract class AbstractClusterLockComponentTest extends AbstractDarwinTes
 				// the test has not created the table
 			}
 		}
-		DarwinTestHelper.deleteAllInfrastructuralPages(getJdbcTemplate());
+		getJdbcTemplate().update("DELETE FROM DARWIN_LOCK");
+		getJdbcTemplate().update(
+			"DELETE FROM DARWIN_SQL WHERE patchId IN (SELECT id FROM DARWIN_PATCH WHERE componentName <> ?)",
+			Darwin.DARWIN_COMPONENT_NAME
+		);
+		getJdbcTemplate().update("DELETE FROM DARWIN_PATCH WHERE componentName <> ?", Darwin.DARWIN_COMPONENT_NAME);
+		getJdbcTemplate().update("DELETE FROM DARWIN WHERE component <> ?", Darwin.DARWIN_COMPONENT_NAME);
+	}
+
+	@AfterAll
+	public static void dropInfrastructureTables(@Autowired DataSource dataSource) {
+		DarwinTestHelper.deleteAllInfrastructuralPages(new JdbcTemplate(dataSource));
 	}
 
 }

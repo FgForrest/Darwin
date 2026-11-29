@@ -215,12 +215,23 @@ public class DefaultDatabaseDarwinStorage extends AbstractDatabaseStorage implem
         return patchFromDb != null && patchFromDb.getFinishedOn() != null;
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * The query answers for all patches at once what {@link #isPatchFinishedInDb(Patch)} answers for each of them
+     * (a platform without the statement gets an empty set) - a subclass that decides differently whether a patch is
+     * finished must override this method as well.
+     */
     @NonNull
     @Override
     public Set<String> getFinishedPatchNames(@NonNull String componentName, @NonNull Platform platform) {
         final String sql = STATEMENTS_CACHE.computeIfAbsent(
             getKey(StorageStatement.GET_FINISHED_PATCH_NAMES), this::readContentFromResource
         );
+        if (sql == null) {
+            // the platform has no such statement (e.g. infrastructure statements supplied by the application)
+            return new HashSet<>();
+        }
         try {
             return new HashSet<>(jdbcTemplate.queryForList(sql, String.class, componentName, platform.name()));
         } catch (BadSqlGrammarException ignored) {
