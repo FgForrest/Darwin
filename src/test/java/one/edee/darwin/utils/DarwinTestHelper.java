@@ -66,6 +66,8 @@ public class DarwinTestHelper {
 	}
 
 	public static void deleteAllInfrastructuralPages(JdbcTemplate jdbcTemplate) {
+		// the state of the dropped tables must not be served from the startup cache
+		StartupCache.clear();
 		safelyExecute(jdbcTemplate, "DROP TABLE DARWIN_SQL");
 		safelyExecute(jdbcTemplate, "DROP TABLE DARWIN_PATCH");
 		safelyExecute(jdbcTemplate, "DROP TABLE DARWIN_LOCK");

@@ -144,6 +144,20 @@ public interface DarwinStorage {
     }
 
     /**
+     * Returns the state of all components - their stored versions and finished patches - read once while the
+     * application starts and shared by all Darwin instances using the same database, so that an up-to-date component
+     * is recognized without asking the database for each of them. Darwin uses it only to confirm that a component is
+     * up to date; anything else is checked in the database.
+     *
+     * @return the state, or null outside the start or when it cannot be read; the default returns null, so Darwin asks
+     * the database for every component (with {@link #getFinishedPatchNames(String, Platform)})
+     */
+    @Nullable
+    default StorageSnapshot getStartupSnapshot() {
+        return null;
+    }
+
+    /**
      * Inserts information about the component to the database with initial data layer version of 1.0
      */
     void insertComponentToDatabase(@NonNull String componentName);
