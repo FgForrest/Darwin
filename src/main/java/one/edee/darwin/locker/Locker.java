@@ -17,6 +17,7 @@ import org.springframework.context.ApplicationContextAware;
 import org.springframework.context.support.AbstractApplicationContext;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DeadlockLoserDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -276,7 +277,7 @@ public class Locker implements InitializingBean, ApplicationContextAware {
             // the random part must not contain the instance delimiter: instance cleanup takes everything from the
             // first delimiter on as the instance identifier
             final String unlockKey = enhanceUnlockKey(UUID.randomUUID().toString());
-            final LockState lockState = lockStorage.createLock(processName, until, unlockKey);
+            final LockState lockState = createLock(processName, until, unlockKey);
             Assert.isTrue(lockState == LockState.LEASED, "Lock was not created!");
 
             final String cleanedUnlockKey = cleanUnlockKey(unlockKey);
@@ -293,6 +294,20 @@ public class Locker implements InitializingBean, ApplicationContextAware {
             throw new ProcessIsLockedException(msg);
         }
 
+    }
+
+    /**
+     * Stores the lock. MySQL may roll back one of two simultaneous inserts of the same process (two nodes taking over
+     * an expired lock) as a deadlock instead of reporting a duplicate key: the insert is then repeated once, so that
+     * the unique constraint decides - a duplicate key means another node holds the lock.
+     */
+    private LockState createLock(String processName, LocalDateTime until, String unlockKey) {
+        try {
+            return lockStorage.createLock(processName, until, unlockKey);
+        } catch (DeadlockLoserDataAccessException ex) {
+            log.info("Insert of the lock of process " + processName + " lost a deadlock, repeating it once: " + ex.getMessage());
+            return lockStorage.createLock(processName, until, unlockKey);
+        }
     }
 
     /**
