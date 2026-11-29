@@ -106,10 +106,11 @@ import java.util.stream.Collectors;
  * - the lock has already been unlocked using the releaseProcess method
  * - the process signalizes TRUE in method lockRestorer.isFinished()
  * <p>
- * CheckLockerTimerTask is triggered every third of the lock validity and extends the lock by the whole validity, so
- * that one failed extension is retried before the lease expires (eg if the lock validity is set to 30min, the lock is
- * extended every 10 minutes by another 30 minutes). `LockRestorer.isFinished()` is therefore called three times per
- * lock validity. An expired lease cannot be renewed: use a validity of at least several seconds, because database time
+ * CheckLockerTimerTask is triggered every third of the lock validity and each renewal sets the expiry one whole validity
+ * after the check, so that one failed extension is retried before the lease expires (eg if the lock validity is set to
+ * 30min, the lock is checked every 10 minutes and expires 30 minutes after the last successful renewal).
+ * `LockRestorer.isFinished()` is therefore called three times per lock validity. An expired lease cannot be renewed:
+ * use a validity of at least several seconds, because database time
  * may have only second precision (e.g. MySQL `DATETIME`, Oracle `SYSDATE`). There is no hard guarantee
  * the CheckLockerTimerTask will be invoked by the system.
  * It uses standard `java.util.concurrent.ScheduledExecutorService.scheduleAtFixedRate` which may not invoke tasks when
