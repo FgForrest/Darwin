@@ -52,12 +52,17 @@ public class CheckLockTimerTask extends TimerTask {
     private int renewCount;
     /**
      * Periodic execution of this task; {@link TimerTask#cancel()} alone does not stop a {@link java.util.concurrent.ScheduledExecutorService}.
+     * <p>
+     * Volatile, like {@link #cancelled}, instead of a lock: {@link #setScheduledFuture} writes this field before it
+     * reads {@link #cancelled}, {@link #cancel()} writes {@link #cancelled} before it reads this field, so at least one
+     * of the two sees the write of the other and cancels the future - in whichever order they run. Cancelling the
+     * future twice is harmless.
      */
-    private ScheduledFuture<?> scheduledFuture;
+    private volatile ScheduledFuture<?> scheduledFuture;
     /**
-     * Set when the task was cancelled before its scheduled future was known.
+     * Set when the task was cancelled - also before its scheduled future was known.
      */
-    private boolean cancelled;
+    private volatile boolean cancelled;
 
     public CheckLockTimerTask(Locker locker, String processName, String unlockKey, long renewTime) {
         this.locker = locker;
@@ -70,12 +75,8 @@ public class CheckLockTimerTask extends TimerTask {
      * Binds the periodic execution of this task so that {@link #cancel()} stops it.
      */
     public void setScheduledFuture(ScheduledFuture<?> scheduledFuture) {
-        final boolean cancelNow;
-        synchronized (this) {
-            this.scheduledFuture = scheduledFuture;
-            cancelNow = cancelled;
-        }
-        if (cancelNow) {
+        this.scheduledFuture = scheduledFuture;
+        if (this.cancelled) {
             scheduledFuture.cancel(false);
         }
     }
@@ -85,11 +86,8 @@ public class CheckLockTimerTask extends TimerTask {
      */
     @Override
     public boolean cancel() {
-        final ScheduledFuture<?> future;
-        synchronized (this) {
-            cancelled = true;
-            future = scheduledFuture;
-        }
+        this.cancelled = true;
+        final ScheduledFuture<?> future = this.scheduledFuture;
         if (future != null) {
             future.cancel(false);
         }
