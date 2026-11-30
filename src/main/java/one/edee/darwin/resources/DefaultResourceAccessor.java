@@ -5,11 +5,14 @@ import lombok.extern.apachecommons.CommonsLog;
 import one.edee.darwin.model.Platform;
 import one.edee.darwin.model.ResourceVersionComparator;
 import one.edee.darwin.storage.IOUtils;
+import one.edee.darwin.utils.StartupCache;
 import org.springframework.context.ResourceLoaderAware;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
+import org.springframework.core.io.support.ResourcePatternResolver;
 import org.springframework.util.Assert;
+import org.springframework.util.ResourceUtils;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -60,13 +63,36 @@ public class DefaultResourceAccessor implements ResourceLoaderAware, ResourceAcc
 	}
 
 	/**
-	 * Returns resource list (means list of resource objects) ordered by name for certain platform.
+	 * Returns resource list (means list of resource objects) ordered by name for certain platform. While the
+	 * application starts a classpath location is scanned only once for all Darwin instances ({@link StartupCache});
+	 * other locations are resolved by the resource loader and scanned every time, and so is every location of
+	 * a subclass, which may scan differently.
 	 *
-	 * @param platform
+	 * @param platform platform whose resources are listed
 	 */
 	@Override
 	public Resource[] getSortedResourceList(Platform platform) {
 		final String normalizedPath = normalizePath(this.resourcePath, platform.getFolderName(), true);
+		if (isCacheableClasspathScan(normalizedPath)) {
+			return StartupCache.getResources(
+				resourceLoader, getClass(), encoding + "|" + normalizedPath,
+				() -> scanSortedResources(normalizedPath)
+			);
+		}
+		return scanSortedResources(normalizedPath);
+	}
+
+	/**
+	 * Returns true when the scan of the location may be shared: a classpath location scanned by this class or by
+	 * {@link ScriptableResourceAccessor}, which scans the same way.
+	 */
+	private boolean isCacheableClasspathScan(String normalizedPath) {
+		return (getClass() == DefaultResourceAccessor.class || getClass() == ScriptableResourceAccessor.class) &&
+			(normalizedPath.startsWith(ResourceUtils.CLASSPATH_URL_PREFIX) ||
+				normalizedPath.startsWith(ResourcePatternResolver.CLASSPATH_ALL_URL_PREFIX));
+	}
+
+	private Resource[] scanSortedResources(String normalizedPath) {
 		final PathMatchingResourcePatternResolver resolver = new PathMatchingResourcePatternResolver(resourceLoader);
 		return getResources(normalizedPath, resolver);
 	}

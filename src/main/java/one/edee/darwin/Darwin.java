@@ -14,6 +14,7 @@ import one.edee.darwin.model.version.VersionComparator;
 import one.edee.darwin.model.version.VersionDescriptor;
 import one.edee.darwin.resources.*;
 import one.edee.darwin.storage.*;
+import one.edee.darwin.utils.StartupCache;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.NoSuchBeanDefinitionException;
@@ -222,9 +223,15 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 			}
 		} else {
 			final VersionComparator versionComparator = new VersionComparator();
-			final VersionDescriptor lastStoredVersion = darwinStorage.getVersionDescriptorForComponent(componentName);
 			final VersionDescriptor currentVersion = new VersionDescriptor(componentVersionString);
+			if (isStorageUpToDateAtStart(componentName, currentVersion, resourceMatcher, versionComparator)) {
+				if (log.isDebugEnabled()) {
+					log.debug("Component " + componentName + " storage contains all patches up to version " + currentVersion + " according to the state read at start - nothing to update.");
+				}
+				return;
+			}
 
+			final VersionDescriptor lastStoredVersion = darwinStorage.getVersionDescriptorForComponent(componentName);
 			if (isStorageUpToDate(componentName, lastStoredVersion, currentVersion, resourceMatcher, versionComparator)) {
 				if (log.isDebugEnabled()) {
 					log.debug("Component " + componentName + " storage contains all patches up to version " + currentVersion + " - nothing to update.");
@@ -267,7 +274,47 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 			return false;
 		}
 		final Platform platform = storageChecker.getPlatform();
-		final Set<String> finishedPatches = darwinStorage.getFinishedPatchNames(componentName, platform);
+		return areAllPatchesFinished(
+			componentName, platform, darwinStorage.getFinishedPatchNames(componentName, platform),
+			currentVersion, resourceMatcher, versionComparator
+		);
+	}
+
+	/**
+	 * Recognizes an up-to-date storage from the state of all components read once while the application starts
+	 * ({@link DarwinStorage#getStartupSnapshot()}), without asking the database. The state may only confirm that the
+	 * storage is up to date - when it does not (e.g. another node has updated the component after the state was read),
+	 * the database is asked as before.
+	 */
+	private boolean isStorageUpToDateAtStart(
+		@NonNull String componentName,
+		@NonNull VersionDescriptor currentVersion,
+		@NonNull ResourceMatcher resourceMatcher,
+		@NonNull VersionComparator versionComparator
+	) {
+		final StorageSnapshot snapshot = darwinStorage.getStartupSnapshot();
+		if (snapshot == null) {
+			return false;
+		}
+		final Platform platform = storageChecker.getPlatform();
+		return snapshot.getPlatform() == platform && snapshot.getVersion(componentName) != null &&
+			areAllPatchesFinished(
+				componentName, platform, snapshot.getFinishedPatchNames(componentName),
+				currentVersion, resourceMatcher, versionComparator
+			);
+	}
+
+	/**
+	 * Returns true when every patch (and create script) available for the current version is among the finished ones.
+	 */
+	private boolean areAllPatchesFinished(
+		@NonNull String componentName,
+		@NonNull Platform platform,
+		@NonNull Set<String> finishedPatches,
+		@NonNull VersionDescriptor currentVersion,
+		@NonNull ResourceMatcher resourceMatcher,
+		@NonNull VersionComparator versionComparator
+	) {
 		if (finishedPatches.isEmpty()) {
 			return false;
 		}
@@ -567,6 +614,8 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 				);
 			}
 		} finally {
+			// the database may have changed - the state of all components read at start must be read again
+			StartupCache.invalidateSnapshots();
 			//release lock
 			if(unlockKey != null) {
 				locker.releaseProcess(processName, unlockKey);

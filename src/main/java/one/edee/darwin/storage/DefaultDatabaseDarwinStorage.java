@@ -7,12 +7,15 @@ import one.edee.darwin.model.Platform;
 import one.edee.darwin.model.SqlCommand;
 import one.edee.darwin.model.version.VersionDescriptor;
 import one.edee.darwin.resources.ResourceMatcher;
+import one.edee.darwin.utils.StartupCache;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.BadSqlGrammarException;
+import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.lang.Nullable;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.DigestUtils;
 
 import java.io.PrintWriter;
@@ -21,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -240,6 +244,95 @@ public class DefaultDatabaseDarwinStorage extends AbstractDatabaseStorage implem
         }
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * A subclass may read other tables or columns, so it gets no state unless it overrides this method. Inside
+     * a transaction the state read could contain uncommitted changes, which must not be shared - every component is
+     * then checked separately.
+     */
+    @Nullable
+    @Override
+    public StorageSnapshot getStartupSnapshot() {
+        if (getClass() != DefaultDatabaseDarwinStorage.class ||
+            TransactionSynchronizationManager.isActualTransactionActive() || dataSource == null) {
+            return null;
+        }
+        return StartupCache.getSnapshot(resourceLoader, dataSource, getClass(), getPlatform(), this::readSnapshot);
+    }
+
+    /**
+     * Reads stored versions and finished patches of all components in two queries.
+     *
+     * @return the state, or null when the infrastructure tables do not exist yet or the state cannot be read
+     */
+    @Nullable
+    private StorageSnapshot readSnapshot() {
+        try {
+            if (!storageChecker.existPatchAndSqlTable()) {
+                return null;
+            }
+            final String versionsSql = STATEMENTS_CACHE.computeIfAbsent(
+                getKey(StorageStatement.GET_ALL_VERSIONS), this::readContentFromResource
+            );
+            final String finishedPatchNamesSql = STATEMENTS_CACHE.computeIfAbsent(
+                getKey(StorageStatement.GET_ALL_FINISHED_PATCH_NAMES), this::readContentFromResource
+            );
+            if (versionsSql == null || finishedPatchNamesSql == null) {
+                // the platform has no such statements (e.g. infrastructure statements supplied by the application)
+                return null;
+            }
+            final Platform platform = getPlatform();
+            return new StorageSnapshot(platform, readVersions(versionsSql), readFinishedPatchNames(finishedPatchNamesSql, platform));
+        } catch (BadSqlGrammarException ignored) {
+            // the statements cannot run against the schema (e.g. the infrastructure tables do not exist yet)
+            return null;
+        } catch (DataAccessException ex) {
+            if (log.isWarnEnabled()) {
+                log.warn("Cannot read the state of all components at once, every component is checked separately: " + ex.getMessage());
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Reads the stored versions of all components. A component without a version, or recorded more than once, gets
+     * no version in the result - Darwin then asks the database about it.
+     */
+    @NonNull
+    private Map<String, String> readVersions(@NonNull String sql) {
+        final Map<String, String> versions = new HashMap<>();
+        final Set<String> recordedComponents = new HashSet<>();
+        final Set<String> ambiguousComponents = new HashSet<>();
+        jdbcTemplate.query(sql, (RowCallbackHandler) rs -> {
+            final String componentName = rs.getString(1);
+            final String version = rs.getString(2);
+            if (!recordedComponents.add(componentName)) {
+                ambiguousComponents.add(componentName);
+            }
+            if (version != null && !version.trim().isEmpty()) {
+                versions.put(componentName, version.trim());
+            }
+        });
+        // a component recorded more than once is left to the database query, as before
+        versions.keySet().removeAll(ambiguousComponents);
+        return versions;
+    }
+
+    /**
+     * Reads the names of finished patches of all components for the platform.
+     */
+    @NonNull
+    private Map<String, Set<String>> readFinishedPatchNames(@NonNull String sql, @NonNull Platform platform) {
+        final Map<String, Set<String>> finishedPatchNames = new HashMap<>();
+        jdbcTemplate.query(
+            sql,
+            (RowCallbackHandler) rs -> finishedPatchNames.computeIfAbsent(rs.getString(1), componentName -> new HashSet<>()).add(rs.getString(2)),
+            platform.name()
+        );
+        return finishedPatchNames;
+    }
+
     @Override
     public boolean isAnyPatchRecordedFor(@NonNull String componentName) {
         final String sql = STATEMENTS_CACHE.computeIfAbsent(
@@ -387,6 +480,8 @@ public class DefaultDatabaseDarwinStorage extends AbstractDatabaseStorage implem
         IS_ANY_PATCH_FOR_COMPONENT("select_isAnyPatchRecordedForComponent.sql"),
         GET_PATCH("select_patchFromDb.sql"),
         GET_FINISHED_PATCH_NAMES("select_finishedPatchNames.sql"),
+        GET_ALL_VERSIONS("select_allVersions.sql"),
+        GET_ALL_FINISHED_PATCH_NAMES("select_allFinishedPatchNames.sql"),
         INSERT_PATCH("insert_patch.sql"),
         MARK_PATCH_AS_FINISHED("update_markPatchAsFinished.sql"),
         UPDATE_SQL_SCRIPT("update_script.sql"),
