@@ -21,6 +21,7 @@ import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
 import org.springframework.context.support.AbstractApplicationContext;
+import org.springframework.core.io.Resource;
 import org.springframework.lang.Nullable;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
@@ -32,6 +33,8 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /**
  * Darwin allows you to automatically update your database layer structure. It tracks version of the data model
@@ -70,6 +73,12 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 	@Getter @Setter private StorageUpdater storageUpdater;
 	@Getter @Setter private StorageChecker storageChecker;
 	@Getter @Setter private PlatformTransactionManager transactionManager;
+	/**
+	 * Pause after each failed attempt to lease the update lock while another node holds it. Darwin makes 20 attempts
+	 * and the {@link Locker} tries each of them {@code retryTimes} times, so the start gives up after at most 20 times
+	 * {@code retryTimes} pauses and fails, unless the other node has updated the database in the meantime.
+	 */
+	@Getter @Setter private int waitForLockInMilliseconds = 5000;
 	@Getter private ApplicationContext applicationContext;
 
     @Override
@@ -216,17 +225,68 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 			final VersionDescriptor lastStoredVersion = darwinStorage.getVersionDescriptorForComponent(componentName);
 			final VersionDescriptor currentVersion = new VersionDescriptor(componentVersionString);
 
+			if (isStorageUpToDate(componentName, lastStoredVersion, currentVersion, resourceMatcher, versionComparator)) {
+				if (log.isDebugEnabled()) {
+					log.debug("Component " + componentName + " storage contains all patches up to version " + currentVersion + " - nothing to update.");
+				}
+				return;
+			}
+
 			ensureRunsUniquely(
 					componentName, lastStoredVersion, versionComparator,
 					() -> doUpdateComponent(
-							lastStoredVersion, componentName, resourceMatcher,
+							// another node may have updated the component while this one was waiting for the lock
+							darwinStorage.getVersionDescriptorForComponent(componentName), componentName, resourceMatcher,
 							versionComparator, currentVersion
+					),
+					() -> isStorageUpToDate(
+							componentName, darwinStorage.getVersionDescriptorForComponent(componentName),
+							currentVersion, resourceMatcher, versionComparator
 					)
 			);
 		}
 
 
     }
+
+	/**
+	 * Recognizes a storage that needs no update without taking the cluster lock: the component has a stored version and
+	 * every patch (and create script) available for the current version is recorded as finished. Besides the patch
+	 * table check it needs a single query, whereas the regular path takes the lock and inserts and checks every patch in
+	 * its own transaction. Anything else (a new patch, a component without version or patch records) takes the regular
+	 * path under the lock, which checks the same conditions again.
+	 */
+	private boolean isStorageUpToDate(
+		@NonNull String componentName,
+		@Nullable VersionDescriptor storedVersion,
+		@NonNull VersionDescriptor currentVersion,
+		@NonNull ResourceMatcher resourceMatcher,
+		@NonNull VersionComparator versionComparator
+	) {
+		if (storedVersion == null || !storageChecker.existPatchAndSqlTable()) {
+			return false;
+		}
+		final Platform platform = storageChecker.getPlatform();
+		final Set<String> finishedPatches = darwinStorage.getFinishedPatchNames(componentName, platform);
+		if (finishedPatches.isEmpty()) {
+			return false;
+		}
+		for (Resource resource : resourceAccessor.getSortedResourceList(platform)) {
+			final String patchName = resourceMatcher.getPatchNameFromResource(resource);
+			if (
+				resourceMatcher.isResourceAcceptable(PatchType.EVOLVE, patchName) ||
+					resourceMatcher.isResourceAcceptable(PatchType.CREATE, patchName)
+			) {
+				final Patch patch = new Patch(patchName, componentName, platform, LocalDateTime.now());
+				// the create script has no version - it is compared as lower than any version, so it must be finished too
+				if (versionComparator.compare(resourceMatcher.getVersionFromPatch(patch), currentVersion) <= 0 &&
+					!finishedPatches.contains(patchName)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
 
 	/**
 	 * This method is used to setup extra Darwin instance that looks up to the Classpath and initializes data
@@ -470,18 +530,23 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 
 	/**
 	 * Ensures that the provided logic executes uniquely by acquiring a process-level lock
-	 * for the specified component. If the lock is already held by another thread, the logic is skipped.
+	 * for the specified component. When another node keeps the lock longer than this node waits for it, the start
+	 * fails - the application must not run on an outdated database structure - unless the other node has finished
+	 * the same update in the meantime.
 	 *
 	 * @param componentName the name of the component for which the process lock is to be acquired
 	 * @param existingVersion the existing version descriptor of the component
 	 * @param comparator the comparator used to compare version descriptors
 	 * @param logic the logic to execute once the lock is acquired
+	 * @param updatedByAnotherNode tells whether the database already contains the result of the logic
+	 * @throws IllegalStateException when the lock cannot be acquired and the database is still not up to date
 	 */
     private void ensureRunsUniquely(
 		@NonNull String componentName,
 		@Nullable VersionDescriptor existingVersion,
 		@NonNull VersionComparator comparator,
-		@NonNull Runnable logic
+		@NonNull Runnable logic,
+		@NonNull BooleanSupplier updatedByAnotherNode
 	) {
 		final String processName = getLockProcessName(componentName);
 		String unlockKey = null;
@@ -490,9 +555,17 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 			unlockKey = acquireProcessLockKey(componentName, existingVersion, comparator, processName);
 			logic.run();
 
-		} catch(ProcessIsLockedException ignored) {
-			String msg = "Skipping darwin - another thread is performing darwin for component " + componentName;
-			log.error(msg);
+		} catch(ProcessIsLockedException ex) {
+			if (updatedByAnotherNode.getAsBoolean()) {
+				if (log.isInfoEnabled()) {
+					log.info("Process " + processName + " is still locked by another node, which has already updated component " + componentName + ".");
+				}
+			} else {
+				throw new IllegalStateException(
+					"Component " + componentName + " cannot be updated: process " + processName +
+						" is locked by another node and the database structure is not up to date.", ex
+				);
+			}
 		} finally {
 			//release lock
 			if(unlockKey != null) {
@@ -502,8 +575,8 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
 	}
 
     /**
-     * Method will try to acquire lock for auto update process. If it fails, it tries several times with some
-     * timeout to let original thread to unlock the process.
+     * Method will try to acquire lock for auto update process. If it fails, it tries several times with
+     * {@link #waitForLockInMilliseconds} pause to let another node finish and release the lock.
      *
      * @throws ProcessIsLockedException if process is locked and cannot be acquired
      */
@@ -522,7 +595,7 @@ public class Darwin implements InitializingBean, ApplicationContextAware {
             while (unlockKey == null && i < 20) {
                 try {
                     i++;
-                    unlockKey = locker.leaseProcess(processName, LocalDateTime.now().plusMinutes(2), 5000);
+                    unlockKey = locker.leaseProcess(processName, LocalDateTime.now().plusMinutes(2), waitForLockInMilliseconds);
                 } catch (ProcessIsLockedException ex) {
                     lastException = ex;
                     if (log.isInfoEnabled()) {
