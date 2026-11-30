@@ -109,19 +109,19 @@ public final class StartupCache {
 			return null;
 		}
 		final SnapshotKey key = new SnapshotKey(dataSource, storageType, platform);
-		StorageSnapshot snapshot = entry.snapshots.get(key);
+		final Map<SnapshotKey, StorageSnapshot> snapshots = entry.snapshots.get();
+		StorageSnapshot snapshot = snapshots.get(key);
 		if (snapshot == null) {
-			final int generation = entry.snapshotGeneration.get();
 			final StorageSnapshot loaded = loader.get();
 			snapshot = loaded == null ? UNAVAILABLE : loaded;
 			entry.snapshotLoads.incrementAndGet();
-			synchronized (entry) {
-				if (generation != entry.snapshotGeneration.get() || CURRENT.get() != entry) {
-					// an update under the lock has changed the database, or the cache has been released, while the
-					// state was being read - the state may already be out of date, so nobody uses it
-					return null;
-				}
-				entry.snapshots.putIfAbsent(key, snapshot);
+			// stored first, checked afterwards: when the map has been replaced meanwhile, the state went to the
+			// replaced map, which no later lookup reads
+			snapshots.putIfAbsent(key, snapshot);
+			if (entry.snapshots.get() != snapshots || CURRENT.get() != entry) {
+				// an update under the lock has changed the database, or the cache has been released, while the
+				// state was being read - the state may already be out of date, so nobody uses it
+				return null;
 			}
 		} else {
 			entry.snapshotReuses.incrementAndGet();
@@ -136,10 +136,7 @@ public final class StartupCache {
 	public static void invalidateSnapshots() {
 		final Entry entry = CURRENT.get();
 		if (entry != null) {
-			synchronized (entry) {
-				entry.snapshotGeneration.incrementAndGet();
-				entry.snapshots.clear();
-			}
+			entry.snapshots.set(new ConcurrentHashMap<>());
 		}
 	}
 
@@ -336,17 +333,15 @@ public final class StartupCache {
 		 * The state of the Darwin tables (versions and finished patches of all components) per data source, storage
 		 * type and platform. The first Darwin instance reads it, the following ones only look up their components in it
 		 * instead of asking the database. Holds {@link #UNAVAILABLE} when the state could not be read, so that the
-		 * following instances do not try again. Emptied by {@link #invalidateSnapshots()} after every update under the
-		 * cluster lock, because the update has changed the database.
+		 * following instances do not try again.
+		 * <p>
+		 * {@link #invalidateSnapshots()} replaces the map with an empty one after every update under the cluster lock,
+		 * because the update has changed the database - a replacement instead of a lock. A state whose read overlapped
+		 * the replacement ends up in the replaced map, which no later lookup reads, and is not used - it may already be
+		 * out of date. A state read while an update is still running is stored until that update invalidates it; it may
+		 * miss records the update adds, and whatever it misses is checked in the database.
 		 */
-		private final Map<SnapshotKey, StorageSnapshot> snapshots = new ConcurrentHashMap<>();
-		/**
-		 * Incremented by every {@link #invalidateSnapshots()}. A state whose read overlapped an invalidation belongs to
-		 * an older generation and is neither stored nor used - it may already be out of date. A state read while an
-		 * update is still running is stored until that update invalidates it; it may miss records the update adds, and
-		 * whatever it misses is checked in the database.
-		 */
-		private final AtomicInteger snapshotGeneration = new AtomicInteger();
+		private final AtomicReference<Map<SnapshotKey, StorageSnapshot>> snapshots = new AtomicReference<>(new ConcurrentHashMap<>());
 		/**
 		 * Results of the classpath scans for patch resources per class loader, scanner type and location. Darwin scans
 		 * the patch location of its component several times while it checks and updates it, and the update of Darwin
