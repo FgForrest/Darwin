@@ -115,16 +115,16 @@ public final class StartupCache {
 			final StorageSnapshot loaded = loader.get();
 			snapshot = loaded == null ? UNAVAILABLE : loaded;
 			entry.snapshotLoads.incrementAndGet();
-			// stored first, checked afterwards: when the map has been replaced meanwhile, the state went to the
-			// replaced map, which no later lookup reads
 			snapshots.putIfAbsent(key, snapshot);
-			if (entry.snapshots.get() != snapshots || CURRENT.get() != entry) {
-				// an update under the lock has changed the database, or the cache has been released, while the
-				// state was being read - the state may already be out of date, so nobody uses it
-				return null;
-			}
 		} else {
 			entry.snapshotReuses.incrementAndGet();
+		}
+		// checked after the store and after the lookup: a state that went to the map, or was found in it, after the
+		// map had been replaced is never used
+		if (entry.snapshots.get() != snapshots || CURRENT.get() != entry) {
+			// an update under the lock has changed the database, or the cache has been released, while the state was
+			// being read or looked up - the state may already be out of date, so nobody uses it
+			return null;
 		}
 		return snapshot == UNAVAILABLE ? null : snapshot;
 	}
@@ -337,9 +337,10 @@ public final class StartupCache {
 		 * <p>
 		 * {@link #invalidateSnapshots()} replaces the map with an empty one after every update under the cluster lock,
 		 * because the update has changed the database - a replacement instead of a lock. A state whose read overlapped
-		 * the replacement ends up in the replaced map, which no later lookup reads, and is not used - it may already be
-		 * out of date. A state read while an update is still running is stored until that update invalidates it; it may
-		 * miss records the update adds, and whatever it misses is checked in the database.
+		 * the replacement ends up in the replaced map and is not used - it may already be out of date: a lookup checks,
+		 * after it has stored or found a state, that the map it used is still the current one. A state read while an
+		 * update is still running is stored until that update invalidates it; it may miss records the update adds, and
+		 * whatever it misses is checked in the database.
 		 */
 		private final AtomicReference<Map<SnapshotKey, StorageSnapshot>> snapshots = new AtomicReference<>(new ConcurrentHashMap<>());
 		/**
