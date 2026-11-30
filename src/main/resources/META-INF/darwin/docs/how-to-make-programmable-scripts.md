@@ -9,7 +9,7 @@ in Darwin.
 <dependency>   
     <groupId>org.freemarker</groupId>
     <artifactId>freemarker</artifactId>
-    <version>2.3.28</version>
+    <version>2.3.35</version>
 </dependency>
 ```
 
@@ -17,7 +17,7 @@ Or Gradle:
 
 ```
 dependencies {
-    compile 'org.freemarker:freemarker:2.3.28'
+    compile 'org.freemarker:freemarker:2.3.35'
 }
 ```
 
