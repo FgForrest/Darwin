@@ -22,9 +22,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.core.io.ResourceLoader;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
+import org.springframework.lang.Nullable;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -133,6 +138,47 @@ public abstract class IntegrationTestStartupCache extends AbstractDarwinTest {
 		assertEquals(Collections.emptyList(), this.recordingDataSource.statements, "An up-to-date component must not query the database while the application starts");
 		assertEquals(0, this.locker.leases.get());
 		assertEquals(2, finishedPatchCount(COMPONENT_B));
+	}
+
+	/**
+	 * An application of modules starts every module in its own child context of the root - some modules with a nested
+	 * context of their own - and keeps all of them open. A module declares its Darwin as a bean, so the Darwin runs
+	 * while the context of the module is being refreshed, when the configuration of that context is already frozen.
+	 * The state of all components must still be read once for all modules: the start is recognized from the root,
+	 * not from the context of the module.
+	 */
+	@Test
+	public void shouldShareStateOfAllComponentsAmongModuleContexts() {
+		// a previous start of the application has created both components
+		final GenericApplicationContext previousStart = new GenericApplicationContext();
+		registerRootBeans(previousStart);
+		previousStart.refresh();
+		try {
+			startComponent(previousStart, COMPONENT_A, "1.1", "componentA");
+			startComponent(previousStart, COMPONENT_B, "1.1", "componentB");
+		} finally {
+			previousStart.close();
+		}
+		resetCounters();
+
+		final List<ConfigurableApplicationContext> modules = new ArrayList<>();
+		try {
+			final ConfigurableApplicationContext moduleA = startModule(this.root, COMPONENT_A, "componentA", null);
+			modules.add(moduleA);
+			assertEquals(2, this.recordingDataSource.countQueriesOfAllComponents(), "The first module must read the state of all components once");
+			resetCounters();
+
+			modules.add(startModule(this.root, COMPONENT_B, "componentB", null));
+			// a nested context whose patch resources are not loaded through an application context
+			modules.add(startModule(moduleA, COMPONENT_B, "componentB", new DefaultResourceLoader()));
+
+			assertEquals(Collections.emptyList(), this.recordingDataSource.statements, "Modules started after the first one must not query the database");
+			assertEquals(0, this.locker.leases.get());
+		} finally {
+			for (int i = modules.size() - 1; i >= 0; i--) {
+				modules.get(i).close();
+			}
+		}
 	}
 
 	@Test
@@ -314,6 +360,31 @@ public abstract class IntegrationTestStartupCache extends AbstractDarwinTest {
 		} finally {
 			context.close();
 		}
+	}
+
+	/**
+	 * Starts a module as an application of modules does: a context of its own with the Spring configuration of Darwin
+	 * and the Darwin of the module declared as a bean, which runs while the context is being refreshed.
+	 *
+	 * @param resourceLoader loader of the patch resources of the module, null for the context of the module
+	 */
+	private static ConfigurableApplicationContext startModule(
+		ApplicationContext parent, String componentName, String fixture, @Nullable ResourceLoader resourceLoader
+	) {
+		final AnnotationConfigApplicationContext module = new AnnotationConfigApplicationContext();
+		module.setParent(parent);
+		module.register(DarwinConfiguration.class);
+		module.registerBean(componentName + "Darwin", Darwin.class, () -> {
+			final Darwin darwin = new DarwinBuilder(module, componentName, "1.1")
+				.withResourceAccessor(new DefaultResourceAccessor(
+					resourceLoader == null ? module : resourceLoader, "UTF-8", FIXTURES + fixture + "/"
+				))
+				.build();
+			darwin.setWaitForLockInMilliseconds(1);
+			return darwin;
+		});
+		module.refresh();
+		return module;
 	}
 
 	private static Darwin createDarwin(ApplicationContext context, String componentName, String version, String fixture) {
