@@ -17,13 +17,14 @@ import org.springframework.context.ApplicationContextAware;
 import org.springframework.context.support.AbstractApplicationContext;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DeadlockLoserDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.Assert;
 
 import javax.sql.DataSource;
-import java.text.SimpleDateFormat;
+import java.util.UUID;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -98,14 +99,20 @@ import java.util.stream.Collectors;
  * By calling these lease methods a new instance of CheckLockTimerTask is created and scheduled and periodically calls your
  * LockRestorer implementation to determine whether lock needs to be prolonged.
  * <p>
- * Lock is renewed as long as:
+ * Lock is renewed until one of the following happens:
  * <p>
- * - the maximum number of lock extensions has been reached (the maximum number is defined by the constant MAX_RENEW_COUNT = 10)
+ * - the maximum number of checks has been reached (the constant MAX_RENEW_COUNT = 29, i.e. checks during about
+ *   9.7 lease periods, so the lock is kept for about 10.7 lease periods)
  * - the lock has already been unlocked using the releaseProcess method
  * - the process signalizes TRUE in method lockRestorer.isFinished()
  * <p>
- * CheckLockerTimerTask is triggered after 70% of the lock validity (eg if the lock validity is set to 10min, the
- * lock is extended after 7 minutes). There is no hard guarantee the CheckLockerTimerTask will be invoked by the system.
+ * CheckLockerTimerTask is triggered every third of the lock validity and each renewal sets the expiry one whole validity
+ * after the check, so that one failed extension is retried before the lease expires (eg if the lock validity is set to
+ * 30min, the lock is checked every 10 minutes and expires 30 minutes after the last successful renewal).
+ * `LockRestorer.isFinished()` is therefore called three times per lock validity. An expired lease cannot be renewed:
+ * use a validity of at least several seconds, because database time
+ * may have only second precision (e.g. MySQL `DATETIME`, Oracle `SYSDATE`). There is no hard guarantee
+ * the CheckLockerTimerTask will be invoked by the system.
  * It uses standard `java.util.concurrent.ScheduledExecutorService.scheduleAtFixedRate` which may not invoke tasks when
  * system is under pressure.
  *
@@ -113,7 +120,8 @@ import java.util.stream.Collectors;
  */
 @CommonsLog
 public class Locker implements InitializingBean, ApplicationContextAware {
-    private static final float CHECK_RENEW_RATIO = 0.7f;
+    private static final int UUID_LENGTH = 36;
+    private static final int MAX_UNLOCK_KEY_LENGTH = 255;
     @Getter
     private final Map<String, LockRestorer> processMap = new ConcurrentHashMap<>();
     /**
@@ -144,12 +152,12 @@ public class Locker implements InitializingBean, ApplicationContextAware {
     @Setter
     private String preferredInstanceIdProvider;
     /**
-     * Default count of retry attempts when lease / renew lease or release lock fails.
+     * Default count of retry attempts when lease / renew lease fails. A lost lease is never retried - it is terminal.
      */
     @Setter
     private int retryTimes = 20;
     /**
-     * Default time to wait between repeated attempts to renew lease or release lock fails.
+     * Default time to wait between repeated attempts to renew lease after a storage failure.
      */
     @Setter
     private long defaultRetryWaitTime = 3000L;
@@ -240,6 +248,8 @@ public class Locker implements InitializingBean, ApplicationContextAware {
      */
     public String leaseProcess(final String processName, final LocalDateTime until, int waitForLockInMilliseconds)
             throws ProcessIsLockedException {
+        // configuration error is deterministic, do not wait for it in the retry loop
+        assertInstanceIdFitsUnlockKey();
         return doWithRetry(() -> {
             try {
                 return leaseProcess(processName, until);
@@ -259,20 +269,22 @@ public class Locker implements InitializingBean, ApplicationContextAware {
      */
     public String leaseProcess(String processName, LocalDateTime until) throws ProcessIsLockedException {
         checkStatus();
+        assertInstanceIdFitsUnlockKey();
         //verify there is no lock
         checkExistingLock(processName);
 
         try {
             until = normalizeDate(until);
-            final String unlockKey = enhanceUnlockKey(Long.toHexString(System.currentTimeMillis()));
-            final LockState lockState = lockStorage.createLock(processName, until, unlockKey);
+            // the random part must not contain the instance delimiter: instance cleanup takes everything from the
+            // first delimiter on as the instance identifier
+            final String unlockKey = enhanceUnlockKey(UUID.randomUUID().toString());
+            final LockState lockState = createLock(processName, until, unlockKey);
             Assert.isTrue(lockState == LockState.LEASED, "Lock was not created!");
 
             final String cleanedUnlockKey = cleanUnlockKey(unlockKey);
             if (log.isDebugEnabled()) {
-                SimpleDateFormat fmt = new SimpleDateFormat("dd.MM.yyyy HH:mm:ss");
                 log.debug("Process " + processName + " locked with unlockKey " + cleanedUnlockKey +
-                        " until " + fmt.format(until));
+                        " until " + until);
             }
 
             return cleanedUnlockKey;
@@ -286,54 +298,108 @@ public class Locker implements InitializingBean, ApplicationContextAware {
     }
 
     /**
-     * Method stores lock on particular process and start lock restorer.
+     * Stores the lock. MySQL may roll back one of two simultaneous inserts of the same process (two nodes taking over
+     * an expired lock) as a deadlock instead of reporting a duplicate key: the insert is then repeated once, so that
+     * the unique constraint decides - a duplicate key means another node holds the lock.
+     */
+    private LockState createLock(String processName, LocalDateTime until, String unlockKey) {
+        try {
+            return lockStorage.createLock(processName, until, unlockKey);
+        } catch (DeadlockLoserDataAccessException ex) {
+            log.info("Insert of the lock of process " + processName + " lost a deadlock, repeating it once: " + ex.getMessage());
+            return lockStorage.createLock(processName, until, unlockKey);
+        }
+    }
+
+    /**
+     * Method stores lock on particular process and start lock restorer. A missing `ScheduledExecutorService` is
+     * reported before the lock is acquired; when the restorer cannot be scheduled, the lock is released again and
+     * the exception is rethrown.
      *
-     * @param processName name of the process we want to lock
-     * @param until       date until lock should be kept providing no one has unlock it by then
+     * @param processName    name of the process we want to lock
+     * @param until          date until lock should be kept providing no one has unlock it by then
+     * @param lockerRestorer asked by every scheduled check whether the process has finished - the lease is renewed
+     *                       only while it has not; `null` leases without renewal
+     * @return key for unlocking stored lock
      * @throws ProcessIsLockedException when lock is already leased
      */
     public String leaseProcess(String processName, LocalDateTime until, LockRestorer lockerRestorer) throws ProcessIsLockedException {
+        checkScheduledExecutorService(lockerRestorer);
         final String unlockKey = leaseProcess(processName, until);
-        setupCheckLockTimerTask(processName, until, lockerRestorer, LocalDateTime.now(), enhanceUnlockKey(unlockKey));
+        startLockRestorer(processName, until, lockerRestorer, unlockKey);
         return cleanUnlockKey(unlockKey);
     }
 
     /**
-     * Method stores lock on particular process and start lock restorer.
+     * Method stores lock on particular process and start lock restorer. A missing `ScheduledExecutorService` is
+     * reported before the lock is acquired; when the restorer cannot be scheduled, the lock is released again and
+     * the exception is rethrown.
      *
-     * @param processName name of the process we want to lock
-     * @param until       date until lock should be kept providing no one has unlock it by then
+     * @param processName               name of the process we want to lock
+     * @param until                     date until lock should be kept providing no one has unlock it by then
+     * @param waitForLockInMilliseconds wait between the `retryTimes` attempts to acquire the lock
+     * @param lockerRestorer            asked by every scheduled check whether the process has finished - the lease is
+     *                                  renewed only while it has not; `null` leases without renewal
      * @return key for unlocking stored lock
      * @throws ProcessIsLockedException when lock is already leased
      */
     public String leaseProcess(String processName, LocalDateTime until, int waitForLockInMilliseconds, LockRestorer lockerRestorer) throws ProcessIsLockedException {
+        checkScheduledExecutorService(lockerRestorer);
         final String unlockKey = leaseProcess(processName, until, waitForLockInMilliseconds);
-        setupCheckLockTimerTask(processName, until, lockerRestorer, LocalDateTime.now(), enhanceUnlockKey(unlockKey));
+        startLockRestorer(processName, until, lockerRestorer, unlockKey);
         return cleanUnlockKey(unlockKey);
     }
 
     /**
-     * Renews lease date for particular process, if you have correct unlock key (otherwise exeption is thrown)
+     * Renews lease date for particular process, if you have correct unlock key. Only an unexpired lease owned by
+     * the unlock key can be renewed - lost ownership is terminal and reported immediately, while a failure of the lock
+     * storage (e.g. a transient database error) is retried `retryTimes` times after `defaultRetryWaitTime`.
      *
      * @param processName name of the process we want to have the lock renewed
      * @param unlockKey   key obtained during lock leasing
      * @param until       date until lock should be kept providing no one has unlock it by then
-     * @throws ProcessIsLockedException when lock is already leased
+     * @throws ProcessIsLockedException when the lease expired, does not exist or is owned by another unlock key
      */
     public void renewLease(final String processName, final String unlockKey, final LocalDateTime until) throws ProcessIsLockedException {
+        checkStatus();
+        for (int attempt = 1; ; attempt++) {
+            try {
+                renewLeaseOnce(processName, unlockKey, until);
+                return;
+            } catch (RuntimeException ex) {
+                if (attempt >= retryTimes) {
+                    throw ex;
+                }
+                log.warn("Failed to renew lease of process " + processName + ": " + ex.getMessage() +
+                    ". Waiting " + defaultRetryWaitTime + " milliseconds to retry the attempt.");
+                try {
+                    Thread.sleep(defaultRetryWaitTime);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw ex;
+                }
+            }
+        }
+    }
+
+    /**
+     * Renews an unexpired lease with a single attempt and no internal retry delays, for callers such as the scheduled
+     * lock restorer that have their own next check. JDBC calls still depend on data source and driver timeouts.
+     *
+     * @param processName name of the process we want to have the lock renewed
+     * @param unlockKey   key obtained during lock leasing
+     * @param until       date until lock should be kept providing no one has unlock it by then
+     * @throws ProcessIsLockedException when the lease expired, does not exist or is owned by another unlock key
+     */
+    public void renewLeaseOnce(final String processName, final String unlockKey, final LocalDateTime until) throws ProcessIsLockedException {
         final String enhancedUnlockKey = enhanceUnlockKey(unlockKey);
         checkStatus();
-        doWithRetry((Supplier<Void>) () -> {
-            final LocalDateTime normalizedUntil = normalizeDate(until);
-            final LockState result = lockStorage.renewLease(processName, enhancedUnlockKey, normalizedUntil);
-
-            if (result == LockState.AVAILABLE) {
-                final String msg = "Failed renew lock, process is locked with different unlock key, or lock does not exist!";
-                log.error(msg);
-                throw new RuntimeException(new ProcessIsLockedException(msg));
-            }
-            return null;
-        }, defaultRetryWaitTime, retryTimes);
+        // A missing, expired or replaced owner cannot become valid by retrying its old key.
+        final LocalDateTime normalizedUntil = normalizeDate(until);
+        final LockState result = lockStorage.renewLease(processName, enhancedUnlockKey, normalizedUntil);
+        if (result == LockState.AVAILABLE) {
+            throw new ProcessIsLockedException("Cannot renew process " + processName + ": lease expired or ownership was lost.");
+        }
     }
 
     /**
@@ -389,23 +455,77 @@ public class Locker implements InitializingBean, ApplicationContextAware {
     private void setupCheckLockTimerTask(String processName, LocalDateTime until, LockRestorer lockerRestorer,
                                          LocalDateTime now, String unlockKey) {
         if (lockerRestorer != null) {
-            final long delayTime = getDelayTimeInMilliseconds(now, until);
             final long renewTime = Duration.between(now, until).toMillis();
+            // Each renewal extends the lease by renewTime and an expired lease cannot be renewed, so checks run
+            // several times per lease: one transiently failed renewal is retried by the next check while the
+            // previous lease is still valid. Non-positive lease fails in scheduleAtFixedRate (the lock is released).
+            final long period = renewTime > 0 ?
+                Math.max(1L, renewTime / CheckLockTimerTask.CHECKS_PER_LEASE) : renewTime;
+            final long delayTime = Math.max(0L, period);
             processMap.put(processName + unlockKey, lockerRestorer);
             final CheckLockTimerTask timerTask = new CheckLockTimerTask(this, processName, unlockKey, renewTime);
-            if (scheduledExecutorService == null) {
-                final Map<String, ScheduledExecutorService> scheduledExecutors = applicationContext.getBeansOfType(ScheduledExecutorService.class);
-                if (!scheduledExecutors.isEmpty()) {
-                    if (scheduledExecutors.size() == 1) {
-                        scheduledExecutorService = scheduledExecutors.values().iterator().next();
-                    } else {
-                        scheduledExecutorService = scheduledExecutors.get(preferredScheduledExecutorService);
-                    }
-                }
-                Assert.notNull(scheduledExecutorService, "Scheduled executor service not found!");
-            }
-            scheduledExecutorService.scheduleAtFixedRate(timerTask, delayTime, renewTime, TimeUnit.MILLISECONDS);
+            timerTask.setScheduledFuture(
+                getScheduledExecutorService().scheduleAtFixedRate(timerTask, delayTime, period, TimeUnit.MILLISECONDS)
+            );
         }
+    }
+
+    /**
+     * Starts the lock restorer of a just acquired lock. When it cannot be started, the lock is released: the caller
+     * gets no unlock key, so the process would stay locked until the lease expires.
+     */
+    private void startLockRestorer(String processName, LocalDateTime until, LockRestorer lockerRestorer, String unlockKey) {
+        final String enhancedUnlockKey = enhanceUnlockKey(unlockKey);
+        try {
+            setupCheckLockTimerTask(processName, until, lockerRestorer, LocalDateTime.now(), enhancedUnlockKey);
+        } catch (RuntimeException ex) {
+            processMap.remove(processName + enhancedUnlockKey);
+            try {
+                lockStorage.releaseProcess(processName, enhancedUnlockKey);
+            } catch (RuntimeException releaseFailure) {
+                ex.addSuppressed(releaseFailure);
+            }
+            throw ex;
+        }
+    }
+
+    /**
+     * A missing scheduler is a configuration error - it is reported before acquiring a lock that could not be renewed.
+     */
+    private void checkScheduledExecutorService(LockRestorer lockerRestorer) {
+        if (lockerRestorer != null) {
+            // a switched-off locker needs no scheduler, report the real cause
+            checkStatus();
+            getScheduledExecutorService();
+        }
+    }
+
+    /**
+     * Returns the scheduler of lock restorers: the configured one, the only one in the context or the preferred one.
+     */
+    private ScheduledExecutorService getScheduledExecutorService() {
+        if (scheduledExecutorService == null) {
+            final Map<String, ScheduledExecutorService> scheduledExecutors = applicationContext.getBeansOfType(ScheduledExecutorService.class);
+            if (!scheduledExecutors.isEmpty()) {
+                if (scheduledExecutors.size() == 1) {
+                    scheduledExecutorService = scheduledExecutors.values().iterator().next();
+                } else {
+                    scheduledExecutorService = scheduledExecutors.get(preferredScheduledExecutorService);
+                }
+            }
+            Assert.notNull(scheduledExecutorService, "Scheduled executor service not found!");
+        }
+        return scheduledExecutorService;
+    }
+
+    /**
+     * Unlock key is a UUID followed by the instance identifier and must fit the 255 characters of the lock table.
+     */
+    private void assertInstanceIdFitsUnlockKey() {
+        Assert.isTrue(
+            UUID_LENGTH + getInstanceId().length() <= MAX_UNLOCK_KEY_LENGTH,
+            "Instance identifier is too long for an execution lock."
+        );
     }
 
     private String cleanUnlockKey(String unlockKey) {
@@ -441,21 +561,6 @@ public class Locker implements InitializingBean, ApplicationContextAware {
                 instanceIdProvider = () -> InstanceIdProvider.DEFAULT_INSTANCE_ID;
         }
         return instanceIdProvider;
-    }
-
-    /**
-     * Get delay time when timer check process
-     *
-     * @param now   created time in milliseconds
-     * @param until expired time of lock in milliseconds
-     * @return delay time in millisecond. Minimal value is 0.
-     */
-    private long getDelayTimeInMilliseconds(LocalDateTime now, LocalDateTime until) {
-        long millis = (long) (Duration.between(now, until).toMillis() * CHECK_RENEW_RATIO);
-        if (millis > 0) {
-            return millis;
-        }
-        return 0;
     }
 
     /**

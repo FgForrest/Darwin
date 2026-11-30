@@ -17,7 +17,13 @@ public interface LockStorage {
 	LocalDateTime getCurrentDatabaseTime();
 
 	/**
-	 * Method returns all existing process locks for specific instance.
+	 * Removes all locks of the given instance, e.g. the locks left behind by its previous run. On MySQL the default
+	 * database storage compares the instance identifier under the collation of the `unlockKey` column, which is
+	 * case-insensitive by default.
+	 * @param instanceId instance part of the unlock keys including the leading delimiter, i.e. everything from the
+	 *                   first `_` of the key on; locks of other instances are kept even when their identifier
+	 *                   ends with this one
+	 * @return the number of removed locks
 	 */
 	int releaseProcessesForInstance(String instanceId);
 
@@ -37,13 +43,14 @@ public interface LockStorage {
 	/**
 	 * Method releases lock.
 	 * @param processName name of the process we want to unlock
-	 * @param unlockKey key for unlocking the process
-	 * @throws IllegalStateException when no lock for the process was found
+	 * @param unlockKey exact owner key, or null to remove only an expired lease
+	 * @throws IllegalStateException when unlockKey is not null and no lock owned by it was found
 	 */
 	LockState releaseProcess(String processName, String unlockKey) throws IllegalStateException;
 
 	/**
-	 * Renews lease date for particular process, if you have correct unlock key (otherwise exception is thrown)
+	 * Atomically renews only a still-valid lease belonging to the supplied owner key.
+	 * Returns AVAILABLE when ownership expired, disappeared or changed.
 	 */
 	LockState renewLease(String processName, String unlockKey, LocalDateTime until);
 

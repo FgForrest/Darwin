@@ -5,9 +5,10 @@ name: CI Release branch
 on:
   push:
     branches: [ "master" ]         # trap each push to master branch
-    paths:                         # but react only to changes in code or pipeline definition
+    paths:                         # but react only to changes in code, pom.xml or pipeline definition
       - src/**.*
       - .github/**.*
+      - pom.xml
 
 jobs:
   build:
